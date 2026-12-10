@@ -254,6 +254,7 @@ struct LastVertexState
 // fall back to HitInfo if compression is not possible (ReSTIR PT doesn't support volume hit yet)
 #if !USE_RESERVOIR_COMPRESSION || HIT_INFO_USE_COMPRESSION || 3 + HIT_INFO_INSTANCE_ID_BITS + HIT_INFO_PRIMITIVE_INDEX_BITS > 32 || SCENE_GEOMETRY_TYPES != (1 << GEOMETRY_TYPE_TRIANGLE_MESH)
 typedef HitInfo HitInfoPacked;
+#define RESERVOIR_HIT_PACKED 0
 
 HitInfo unpackReservoirHitInfo(HitInfo input)
 {
@@ -265,6 +266,7 @@ HitInfo packReservoirHitInfo(HitInfo input)
     return input;
 }
 #else
+#define RESERVOIR_HIT_PACKED 1
 struct HitInfoPacked
 {
     uint2 data;
@@ -330,10 +332,88 @@ struct PathReservoir
 #else
     uint packedRcWi;    
 
+    // When the reconnection vertex is a positional analytic light sampled by NEE (invalid reconnectionHit with type id
+    // 1 = point/spot or 2 = area in data[0], the same condition Shift.slang uses), `reconnectionWi` holds a world-space
+    // position rather than a direction. A position cannot go through the octahedral unit-vector encoding, so in that
+    // case the three components are stored as raw floats:
+    //   x -> packedRcWi, y -> reconnectionHit.data[1] (barycentrics, unused for a light vertex; with the unpacked
+    //   HitInfo layout rcLightN0 is used instead), z -> rcLightPosZ.
+    // The area-light normal (reconnectionHit.data.yzw, which HitInfoPacked does not keep) is stored in rcLightN0..2.
+    // All other cases (directions, surface hits) use the regular compression.
+    uint rcLightPosZ;
+    uint rcLightN0;
+    uint rcLightN1;
+    uint rcLightN2;
+
+    bool isRcPositionalLight()
+    {
+        const uint id = reconnectionHit.data[0];
+        return (id == 1u || id == 2u) && pathFlags.lastVertexNEE() &&
+               int(pathFlags.pathLength()) + 1 == pathFlags.rcVertexLength();
+    }
+
     property float3 reconnectionWi
     {
-        get { return decodeNormal2x16(packedRcWi); }
-        set { packedRcWi = encodeNormal2x16(newValue); }
+        get
+        {
+            if (!isRcPositionalLight())
+                return decodeNormal2x16(packedRcWi);
+#if RESERVOIR_HIT_PACKED
+            return float3(asfloat(packedRcWi), asfloat(reconnectionHit.data[1]), asfloat(rcLightPosZ));
+#else
+            return float3(asfloat(packedRcWi), asfloat(rcLightN0), asfloat(rcLightPosZ));
+#endif
+        }
+        set
+        {
+            if (!isRcPositionalLight())
+            {
+                packedRcWi = encodeNormal2x16(newValue);
+            }
+            else
+            {
+                packedRcWi = asuint(newValue.x);
+#if RESERVOIR_HIT_PACKED
+                reconnectionHit.data[1] = asuint(newValue.y);
+#else
+                rcLightN0 = asuint(newValue.y);
+#endif
+                rcLightPosZ = asuint(newValue.z);
+            }
+        }
+    }
+
+    static const bool kRcLightNormalStored = RESERVOIR_HIT_PACKED;
+
+    /** Returns the area-light normal of a positional-light reconnection vertex.
+        Only valid if kRcLightNormalStored is true. Otherwise the unpacked HitInfo keeps the normal itself.
+    */
+    float3 rcLightNormal()
+    {
+#if RESERVOIR_HIT_PACKED
+        return float3(asfloat(rcLightN0), asfloat(rcLightN1), asfloat(rcLightN2));
+#else
+        return float3(0.f);
+#endif
+    }
+
+    [mutating]
+    void storeRcLightNormal(HitInfo hit)
+    {
+#if RESERVOIR_HIT_PACKED
+        rcLightN0 = hit.data[1];
+        rcLightN1 = hit.data[2];
+        rcLightN2 = hit.data[3];
+#endif
+    }
+
+    [mutating]
+    void copyRcLightData(PathReservoir r)
+    {
+        rcLightPosZ = r.rcLightPosZ;
+        rcLightN0 = r.rcLightN0;
+        rcLightN1 = r.rcLightN1;
+        rcLightN2 = r.rcLightN2;
     }
 #endif
 
@@ -394,6 +474,9 @@ struct PathReservoir
         this.filmLensSample = 0.f;
 #endif
         this.reconnectionHit = packReservoirHitInfo(state.reconnectionHit);
+#if USE_RESERVOIR_COMPRESSION
+        this.storeRcLightNormal(state.reconnectionHit);
+#endif
         this.pathFlags = state.pathFlags;
         this.reconnectionJacobian = state.reconnectionJacobian;
         this.reconnectionIncidentRadiance = state.reconnectionIncidentRadiance;
@@ -413,6 +496,9 @@ struct PathReservoir
 #endif
         r.initRandomSeed = initRandomSeed;
         r.reconnectionHit = packReservoirHitInfo(state.reconnectionHit);
+#if USE_RESERVOIR_COMPRESSION
+        r.storeRcLightNormal(state.reconnectionHit);
+#endif
         r.pathFlags = state.pathFlags;
         r.reconnectionJacobian = state.reconnectionJacobian;
         r.reconnectionIncidentRadiance = state.reconnectionIncidentRadiance;
@@ -441,6 +527,9 @@ struct PathReservoir
         if (sampleSelected)
         {
             this.reconnectionHit = packReservoirHitInfo(state.reconnectionHit);
+#if USE_RESERVOIR_COMPRESSION
+            this.storeRcLightNormal(state.reconnectionHit);
+#endif
         }
         this.integrand = sampleSelected ? state.integrand : this.integrand;
         this.reconnectionJacobian = sampleSelected ? state.reconnectionJacobian : this.reconnectionJacobian;
@@ -476,6 +565,8 @@ struct PathReservoir
         this.reconnectionWi            = sampleSelected ? inReservoir.reconnectionWi : this.reconnectionWi;
 #else
         this.packedRcWi      = sampleSelected ? inReservoir.packedRcWi : this.packedRcWi;
+        if (sampleSelected)
+            this.copyRcLightData(inReservoir);
 #endif
 
         return sampleSelected;
@@ -499,6 +590,7 @@ struct PathReservoir
         this.reconnectionWi               = inReservoir.reconnectionWi;
 #else
         this.packedRcWi                   = inReservoir.packedRcWi;
+        this.copyRcLightData(inReservoir);
 #endif
     }
 

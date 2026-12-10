@@ -293,6 +293,11 @@ float3 shiftPathReconnection(const ReSTIRPT restirpt, const ReSTIRPathTracingPar
 #if !HIT_INFO_USE_COMPRESSION
         rcVertexSd.faceN = asfloat(rcVertexHit.data.yzw);
 #endif
+#if USE_RESERVOIR_COMPRESSION
+        // HitInfoPacked does not keep data.yzw, the normal is stored in the reservoir instead.
+        if (PathReservoir::kRcLightNormalStored)
+            rcVertexSd.faceN = srcReservoir.rcLightNormal();
+#endif
         rcVertexHitExists = true;
         isPointLight = rcVertexHit.data.x == 1;
     }
